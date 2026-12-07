@@ -61,6 +61,10 @@ reference/history.
   The installer ignores a %LOCALAPPDATA% override and always installs into the
   real per-user folder (a test with fake APPDATA/LOCALAPPDATA reinstalled this
   PC's gcloud; credentials survived), so FindGcloud checks the shell folder too.
+- **Switch account** (v2.2.0, `ReconfigureProjectAsync`): after any sign-in the
+  saved project is kept only if the new account can list it; otherwise the
+  server is stopped, the picker opens and the pick is saved and started. The ADC
+  quota project follows the saved project; the account e-mail is shown.
 - **Project picker**: list button next to Project ID lists the account's
   projects (Cloud Resource Manager v1, token from
   `gcloud auth application-default print-access-token`). After first sign-in

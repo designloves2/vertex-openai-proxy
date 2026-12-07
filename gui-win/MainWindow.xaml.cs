@@ -273,13 +273,21 @@ public sealed partial class MainWindow : Window
         try { EnvFile.Write(_paths.Env, v); }
         catch (Exception ex) { ShowBanner(InfoBarSeverity.Error, "Could not save .env", ex.Message); return; }
         var oldPort = _saved.Port;
+        var projectChanged = v.ProjectId != _saved.ProjectId;
         _saved = v;
         UpdateSummary();
         MarkDirty();
         Log("Settings saved to .env");
-        if (_server.IsRunning)
+        var start = _server.IsRunning || (_startAfterSave && v.ProjectId.Length > 0);
+        if (start) _startAfterSave = false;
+        if (projectChanged && GoogleAuth.FindGcloud() is { } gcloud && GoogleAuth.Check(_paths).State == AuthState.SignedIn)
         {
-            await _server.StopAsync(oldPort);
+            try { await GoogleAuth.SetQuotaProjectAsync(gcloud, v.ProjectId, l => EnqueueLog("[gcloud] " + l), CancellationToken.None); }
+            catch (Exception ex) { Log("Could not set the quota project: " + ex.Message); }
+        }
+        if (start)
+        {
+            if (_server.IsRunning) await _server.StopAsync(oldPort);
             StartServer();
         }
     }
@@ -426,7 +434,7 @@ public sealed partial class MainWindow : Window
         AuthIcon.Foreground = new SolidColorBrush(ok ? Windows.UI.Color.FromArgb(255, 16, 185, 129) : Windows.UI.Color.FromArgb(255, 234, 179, 8));
         AuthStatusText.Text = st.State switch
         {
-            AuthState.SignedIn => "Signed in (Application Default Credentials)",
+            AuthState.SignedIn => _accountEmail is { } mail ? $"Signed in as {mail}" : "Signed in (Application Default Credentials)",
             AuthState.ServiceAccountKey => "Using a service account key from .env",
             AuthState.KeyFileMissing => "Service account key file not found",
             _ => "Not signed in",
@@ -434,9 +442,11 @@ public sealed partial class MainWindow : Window
         AuthDetailText.Text = st.State == AuthState.NotSignedIn && gcloud == null
             ? "Google Cloud CLI will be installed automatically, then your browser opens for sign-in."
             : st.Detail;
-        SignInText.Text = st.State == AuthState.SignedIn ? "Sign in again" : gcloud == null ? "Set up and sign in" : "Sign in with Google";
+        SignInText.Text = st.State == AuthState.SignedIn ? "Switch account" : gcloud == null ? "Set up and sign in" : "Sign in with Google";
         SignInButton.IsEnabled = _authCts == null;
         InstallGcloudButton.Visibility = Visibility.Collapsed; // install is part of the one-click setup
+
+        if (st.State == AuthState.SignedIn && gcloud != null) _ = LoadAccountAsync(gcloud);
 
         FirstRunBar.IsOpen = !ok;
         FirstRunBar.Visibility = ok ? Visibility.Collapsed : Visibility.Visible;
@@ -449,6 +459,54 @@ public sealed partial class MainWindow : Window
             ShowPage(true);
             DispatcherQueue.TryEnqueue(() => _ = RunSetupAsync());
         }
+    }
+
+    bool _startAfterSave; // server was stopped for an account switch; start it once a project is saved
+    string? _accountEmail;
+    DateTime _accountStamp; // ADC file time the e-mail was read for
+
+    /// <summary>Reads the signed-in e-mail once per credentials file (it may be replaced outside the app).</summary>
+    async Task LoadAccountAsync(string gcloud)
+    {
+        var stamp = File.GetLastWriteTimeUtc(GoogleAuth.AdcPath);
+        if (stamp == _accountStamp) return;
+        _accountStamp = stamp;
+        _accountEmail = null;
+        try { _accountEmail = await GoogleAuth.GetAccountEmailAsync(gcloud, CancellationToken.None); }
+        catch (Exception ex) { Log("Could not read the account e-mail: " + ex.Message); }
+        if (_authCts == null) RefreshAuth();
+    }
+
+    /// <summary>
+    /// After a sign-in (possibly with another account): keep the saved project only if
+    /// this account can see it, otherwise have the user pick one of the new account's.
+    /// </summary>
+    async Task ReconfigureProjectAsync(string gcloud, CancellationToken ct)
+    {
+        List<GoogleAuth.GcpProject>? projects = null;
+        try { projects = await GoogleAuth.ListProjectsAsync(gcloud, ct); }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex) { Log("Could not list projects: " + ex.Message); }
+
+        var current = _saved.ProjectId;
+        if (!string.IsNullOrWhiteSpace(current) && (projects == null || projects.Any(p => p.Id == current)))
+        {
+            await GoogleAuth.SetQuotaProjectAsync(gcloud, current, l => EnqueueLog("[gcloud] " + l), ct);
+            if (_server.IsRunning) await RestartServerAsync(); // server reads credentials at start
+            else if (_options.AutoStartServer) StartServer();
+            return;
+        }
+
+        // The old project belongs to another account: stop serving with it.
+        _startAfterSave = _server.IsRunning || _options.AutoStartServer;
+        if (_server.IsRunning) await _server.StopAsync(CurrentPort);
+        if (!string.IsNullOrWhiteSpace(current))
+        {
+            ProjectBox.Password = "";
+            MarkDirty();
+            ShowBanner(InfoBarSeverity.Warning, "Choose a project", "This Google account cannot access the previous project. Pick one of its projects.");
+        }
+        await PickProjectAsync(autoFill: true, saveOnPick: true);
     }
 
     void SetAuthBusy(bool busy)
@@ -475,14 +533,12 @@ public sealed partial class MainWindow : Window
             var gcloud = GoogleAuth.FindGcloud() ?? await GoogleAuth.InstallGcloudAsync(AuthProgress, _authCts.Token);
             if (gcloud == null) { AuthProgress("Google Cloud CLI could not be installed. Check your internet connection and try again."); return; }
             AuthProgress("A browser window is opening - sign in with your Google account there.");
-            var ok = await GoogleAuth.SignInAsync(gcloud, _saved.ProjectId, l => EnqueueLog("[gcloud] " + l), _authCts.Token);
+            var ok = await GoogleAuth.SignInAsync(gcloud, l => EnqueueLog("[gcloud] " + l), _authCts.Token);
             Log(ok ? "Google sign-in completed." : "Google sign-in did not complete.");
             if (ok)
             {
-                if (_server.IsRunning) await RestartServerAsync(); // server reads credentials at start
-                else if (_options.AutoStartServer) StartServer();
-                // New PC with no project yet: offer the account's projects right away.
-                if (string.IsNullOrWhiteSpace(_saved.ProjectId)) await PickProjectAsync(autoFill: true);
+                _accountStamp = default;
+                await ReconfigureProjectAsync(gcloud, _authCts.Token);
             }
         }
         catch (OperationCanceledException) { Log("Setup cancelled."); }
@@ -500,13 +556,13 @@ public sealed partial class MainWindow : Window
     // ---------- project picker ----------
     bool _projectsLoading;
 
-    async void ProjectPick_Click(object sender, RoutedEventArgs e) => await PickProjectAsync(autoFill: false);
+    async void ProjectPick_Click(object sender, RoutedEventArgs e) => await PickProjectAsync(autoFill: false, saveOnPick: false);
 
     /// <summary>
     /// Lists the account's projects and shows them as a menu under the Project ID
     /// field. autoFill (right after first sign-in): one project -> fill it in silently.
     /// </summary>
-    async Task PickProjectAsync(bool autoFill)
+    async Task PickProjectAsync(bool autoFill, bool saveOnPick)
     {
         if (_projectsLoading) return;
         var gcloud = GoogleAuth.FindGcloud();
@@ -521,7 +577,7 @@ public sealed partial class MainWindow : Window
         {
             var projects = await GoogleAuth.ListProjectsAsync(gcloud, CancellationToken.None);
             if (projects.Count == 0) { ShowBanner(InfoBarSeverity.Warning, "No projects found", "This Google account has no active Google Cloud projects."); return; }
-            if (autoFill && projects.Count == 1) { ApplyProject(projects[0].Id); return; }
+            if (autoFill && projects.Count == 1) { ApplyProject(projects[0].Id, saveOnPick); return; }
 
             var menu = new MenuFlyout { Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.BottomEdgeAlignedLeft };
             var current = ProjectBox.Password.Trim();
@@ -533,7 +589,7 @@ public sealed partial class MainWindow : Window
                     IsChecked = p.Id == current,
                 };
                 var id = p.Id;
-                item.Click += (_, _) => ApplyProject(id);
+                item.Click += (_, _) => ApplyProject(id, saveOnPick);
                 menu.Items.Add(item);
             }
             ShowPage(false);
@@ -547,12 +603,12 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    void ApplyProject(string id)
+    void ApplyProject(string id, bool save)
     {
         var firstTime = string.IsNullOrWhiteSpace(_saved.ProjectId);
         ProjectBox.Password = id;
         MarkDirty();
-        if (firstTime) { Log($"Project selected: {id} - saving."); Save_Click(this, new RoutedEventArgs()); }
+        if (firstTime || save) { Log($"Project selected: {id} - saving."); Save_Click(this, new RoutedEventArgs()); }
         else Log($"Project selected: {id} - press Save & Restart to apply.");
     }
 

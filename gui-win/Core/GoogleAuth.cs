@@ -72,15 +72,33 @@ public static class GoogleAuth
 
     /// <summary>
     /// Runs `gcloud auth application-default login`: it opens the browser, the user
-    /// signs in there, and gcloud writes the ADC file. Then sets the quota project
-    /// (avoids "quota project" warnings/403s) when a project ID is known.
+    /// signs in there, and gcloud writes the ADC file.
     /// </summary>
-    public static async Task<bool> SignInAsync(string gcloud, string? projectId, Action<string> log, CancellationToken ct)
+    public static async Task<bool> SignInAsync(string gcloud, Action<string> log, CancellationToken ct) =>
+        await RunAsync(gcloud, "auth application-default login --quiet", log, ct) == 0 && File.Exists(AdcPath);
+
+    /// <summary>
+    /// Points the ADC quota project at the selected project (avoids "quota project"
+    /// warnings/403s, in particular after switching to another Google account).
+    /// </summary>
+    public static async Task SetQuotaProjectAsync(string gcloud, string projectId, Action<string> log, CancellationToken ct)
     {
-        var ok = await RunAsync(gcloud, "auth application-default login --quiet", log, ct) == 0 && File.Exists(AdcPath);
-        if (ok && !string.IsNullOrWhiteSpace(projectId))
-            await RunAsync(gcloud, $"auth application-default set-quota-project {projectId} --quiet", log, ct);
-        return ok;
+        // Passed through cmd.exe: only accept characters a project ID can contain.
+        if (projectId.Length == 0 || !projectId.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '.' or ':')) return;
+        await RunAsync(gcloud, $"auth application-default set-quota-project {projectId} --quiet", log, ct);
+    }
+
+    /// <summary>E-mail of the account behind the ADC credentials, or null if it can't be read.</summary>
+    public static async Task<string?> GetAccountEmailAsync(string gcloud, CancellationToken ct)
+    {
+        var token = (await CaptureAsync(gcloud, "auth application-default print-access-token --quiet", ct)).Trim();
+        if (string.IsNullOrEmpty(token) || token.Contains(' ')) return null;
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+        http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+        using var resp = await http.GetAsync("https://www.googleapis.com/oauth2/v3/userinfo", ct);
+        if (!resp.IsSuccessStatusCode) return null;
+        using var doc = System.Text.Json.JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct));
+        return doc.RootElement.TryGetProperty("email", out var e) ? e.GetString() : null;
     }
 
     public sealed record GcpProject(string Id, string Name);

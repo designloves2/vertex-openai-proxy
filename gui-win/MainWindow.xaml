@@ -206,7 +206,7 @@
                                     <ProgressRing x:Name="AuthRing" IsActive="False" Width="20" Height="20" />
                                 </StackPanel>
                                 <TextBlock Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorTertiaryBrush}" TextWrapping="Wrap"
-                                           Text="Sign-in opens your browser (gcloud auth application-default login). Credentials are stored per Windows user, not in .env, so each PC signs in once." />
+                                           Text="Sign-in opens your browser (gcloud auth application-default login). Credentials are stored per Windows user, not in .env. Use Switch account to sign in with another one; you will be asked for a project if needed." />
                             </StackPanel>
                         </Border>
 
